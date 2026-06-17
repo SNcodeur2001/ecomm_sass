@@ -1,0 +1,1283 @@
+Plan d’implémentation découpé par fonctionnalité avec ton workflow Git :
+
+```text
+main       = branche déployée en production
+dev        = branche d’intégration / test
+feature/*  = branche de développement d’une fonctionnalité
+```
+
+Règle de flux :
+
+```text
+feature/* → dev → main
+```
+
+Tu ne merges jamais directement `feature/*` vers `main`.
+
+---
+
+# 1. Organisation Git recommandée
+
+## Branches
+
+```text
+main
+dev
+feature/billing-db-schema
+feature/billing-server-functions
+feature/super-admin-plans
+feature/super-admin-subscriptions
+feature/super-admin-invoices
+feature/seller-billing
+feature/enforce-billing-access
+feature/plan-limits
+feature/billing-history
+feature/notifications
+feature/final-qa
+```
+
+## Workflow à suivre pour chaque fonctionnalité
+
+```bash
+# 1. Se placer sur dev
+git checkout dev
+git pull origin dev
+
+# 2. Créer une branche feature
+git checkout -b feature/nom-de-la-fonctionnalite
+
+# 3. Développer
+git add .
+git commit -m "feat: ajouter gestion des plans"
+
+# 4. Envoyer la branche
+git push origin feature/nom-de-la-fonctionnalite
+
+# 5. Créer une PR ou merger localement vers dev
+git checkout dev
+git merge --no-ff feature/nom-de-la-fonctionnalite
+
+# 6. Tester sur dev
+npm run build
+npm run lint
+
+# 7. Si tout est bon, merger dev vers main
+git checkout main
+git pull origin main
+git merge --no-ff dev
+git push origin main
+```
+
+---
+
+# 2. Phase 0 — Préparation qualité
+
+## Branche
+
+```text
+feature/quality-lint
+```
+
+## Objectif
+
+Avant d’ajouter la partie SaaS, il faut que la base technique soit propre.
+
+Le projet build correctement, mais le lint échoue actuellement. Il faut corriger ça avant de créer beaucoup de nouvelles fonctionnalités.
+
+## Tâches
+
+- Corriger les erreurs ESLint.
+- Corriger le format Prettier.
+- Ajouter un script `typecheck` dans `package.json`.
+- Vérifier que le build fonctionne.
+- Vérifier que le lint fonctionne.
+
+## Fichiers concernés
+
+```text
+package.json
+src/routes/**/*.tsx
+src/components/**/*.tsx
+src/hooks/**/*.ts
+```
+
+## Commandes à faire passer
+
+```bash
+npm run build
+npm run lint
+npm run typecheck
+```
+
+## Critères d’acceptation
+
+- `npm run build` passe.
+- `npm run lint` passe.
+- `npm run typecheck` passe.
+- Aucune erreur TypeScript majeure.
+
+## Merge
+
+```text
+feature/quality-lint → dev → main
+```
+
+---
+
+# 3. Phase 1 — Schéma de facturation
+
+## Branche
+
+```text
+feature/billing-db-schema
+```
+
+## Objectif
+
+Créer la base de données nécessaire pour gérer les plans, abonnements, factures et historiques.
+
+## Tâches
+
+Créer une migration Supabase.
+
+Exemple :
+
+```text
+supabase/migrations/20260617000001_create_billing_schema.sql
+```
+
+## Tables à créer
+
+### `plans`
+
+```text
+id
+key
+name
+description
+price
+currency
+billing_period
+is_active
+max_products
+max_orders
+max_clients
+allow_custom_domain
+allow_remove_branding
+allow_advanced_analytics
+created_at
+```
+
+### `shop_subscriptions`
+
+```text
+id
+shop_id
+plan_id
+status
+started_at
+current_period_start
+current_period_end
+ends_at
+cancelled_at
+suspended_at
+suspension_reason
+assigned_by
+created_at
+updated_at
+```
+
+### `invoices`
+
+```text
+id
+shop_id
+plan_id
+invoice_number
+amount
+currency
+status
+period_start
+period_end
+due_at
+paid_at
+payment_method
+notes
+created_by
+created_at
+updated_at
+```
+
+### `shop_access_events`
+
+```text
+id
+shop_id
+actor_user_id
+action
+details
+created_at
+```
+
+## Plans par défaut à créer
+
+```text
+starter
+pro
+premium
+```
+
+Exemple :
+
+| Plan | Prix | Produits | Commandes | Domaine | Branding |
+|---|---:|---:|---:|---:|---:|
+| Starter | 0 | 20 | 100 | Non | WA Shop visible |
+| Pro | 10 000 FCFA/mois | 200 | 1000 | Optionnel | Branding supprimable |
+| Premium | 20 000 FCFA/mois | Illimité | Illimité | Oui | Branding supprimé |
+
+## RLS à prévoir
+
+### `plans`
+
+- tout utilisateur connecté peut lire les plans actifs,
+- seul le super admin peut créer/modifier/supprimer.
+
+### `shop_subscriptions`
+
+- super admin peut tout lire/modifier,
+- owner peut lire uniquement sa propre subscription,
+- owner ne peut pas modifier lui-même son abonnement.
+
+### `invoices`
+
+- super admin peut tout lire/modifier,
+- owner peut lire ses propres factures,
+- owner ne peut pas modifier ses factures.
+
+### `shop_access_events`
+
+- super admin peut tout lire,
+- owner peut lire les événements de sa boutique.
+
+## Critères d’acceptation
+
+- Les tables existent dans Supabase.
+- Les policies RLS sont actives.
+- Les plans par défaut sont créés.
+- Un vendeur ne peut pas modifier son propre plan.
+- Un super admin peut modifier les plans et abonnements.
+
+## Merge
+
+```text
+feature/billing-db-schema → dev → main
+```
+
+---
+
+# 4. Phase 2 — Fonctions serveur de facturation
+
+## Branche
+
+```text
+feature/billing-server-functions
+```
+
+## Objectif
+
+Créer les fonctions backend qui seront utilisées par le super admin et par l’application.
+
+## Fichier recommandé
+
+```text
+src/lib/api/billing.server.ts
+```
+
+ou :
+
+```text
+src/lib/api/billing.ts
+```
+
+avec `createServerFn`.
+
+## Fonctions à créer
+
+### `assignPlan`
+
+Rôle : super admin uniquement.
+
+Paramètres :
+
+```text
+shop_id
+plan_id
+status
+started_at
+current_period_start
+current_period_end
+reason
+```
+
+Actions :
+
+- assigner un plan à une boutique,
+- créer ou mettre à jour `shop_subscriptions`,
+- enregistrer un événement dans `shop_access_events`.
+
+---
+
+### `suspendShop`
+
+Rôle : super admin uniquement.
+
+Paramètres :
+
+```text
+shop_id
+reason
+```
+
+Actions :
+
+- passer la subscription en `suspended`,
+- ajouter `suspended_at`,
+- ajouter `suspension_reason`,
+- enregistrer l’événement.
+
+---
+
+### `reactivateShop`
+
+Rôle : super admin uniquement.
+
+Paramètres :
+
+```text
+shop_id
+reason
+```
+
+Actions :
+
+- passer la subscription en `active`,
+- supprimer la suspension,
+- enregistrer l’événement.
+
+---
+
+### `recordPayment`
+
+Rôle : super admin uniquement.
+
+Paramètres :
+
+```text
+shop_id
+invoice_id
+payment_method
+paid_at
+notes
+```
+
+Actions :
+
+- marquer la facture comme `paid`,
+- activer ou prolonger l’abonnement,
+- enregistrer l’événement.
+
+---
+
+### `markInvoiceOverdue`
+
+Rôle : super admin uniquement.
+
+Actions :
+
+- passer la facture en `overdue`.
+
+---
+
+### `getEffectivePlan`
+
+Rôle : lecture publique sécurisée.
+
+Objectif :
+
+Calculer le vrai statut d’une boutique.
+
+Priorité du statut :
+
+```text
+suspended > expired > cancelled > active > starter
+```
+
+Une boutique est publique seulement si :
+
+```text
+shop.is_active = true
+ET subscription.status = active
+ET current_period_end >= now()
+```
+
+---
+
+### `canCreateProduct`
+
+Objectif :
+
+Vérifier si le vendeur peut créer un produit selon son plan.
+
+---
+
+### `canCreateOrder`
+
+Objectif :
+
+Vérifier si le vendeur peut accepter une commande selon son plan.
+
+## Critères d’acceptation
+
+- Les fonctions existent.
+- Les fonctions sont protégées.
+- Un vendeur ne peut pas s’attribuer Premium.
+- Un super admin peut attribuer/suspendre/réactiver.
+- Le statut effectif est correctement calculé.
+
+## Merge
+
+```text
+feature/billing-server-functions → dev → main
+```
+
+---
+
+# 5. Phase 3 — Gestion des plans côté super admin
+
+## Branche
+
+```text
+feature/super-admin-plans
+```
+
+## Objectif
+
+Permettre au super admin de créer et modifier les plans Pro, Premium, Starter.
+
+## Nouvelle route
+
+```text
+src/routes/_authenticated/super-admin/plans.tsx
+```
+
+## URL
+
+```text
+/super-admin/plans
+```
+
+## Fonctionnalités
+
+- voir la liste des plans,
+- créer un plan,
+- modifier un plan,
+- activer/désactiver un plan,
+- modifier le prix,
+- modifier les limites :
+  - max produits,
+  - max commandes,
+  - max clients,
+- activer/désactiver les options :
+  - domaine personnalisé,
+  - suppression branding,
+  - statistiques avancées.
+
+## Composants utiles
+
+```text
+src/components/billing/plan-form.tsx
+src/components/billing/plan-card.tsx
+src/components/billing/plan-status-badge.tsx
+```
+
+## Critères d’acceptation
+
+- Le super admin voit les plans.
+- Il peut créer un plan.
+- Il peut modifier un plan.
+- Il peut désactiver un plan.
+- Un vendeur ne peut pas accéder à cette page.
+
+## Merge
+
+```text
+feature/super-admin-plans → dev → main
+```
+
+---
+
+# 6. Phase 4 — Attribution des plans aux boutiques
+
+## Branche
+
+```text
+feature/super-admin-subscriptions
+```
+
+## Objectif
+
+Permettre au super admin d’attribuer un plan à une boutique.
+
+## Nouvelle route
+
+```text
+src/routes/_authenticated/super-admin/subscriptions.tsx
+```
+
+## URL
+
+```text
+/super-admin/subscriptions
+```
+
+## Fonctionnalités
+
+- voir toutes les boutiques,
+- voir le plan actuel,
+- voir la date de début,
+- voir la date de fin,
+- assigner un plan,
+- changer de plan,
+- suspendre une boutique,
+- réactiver une boutique,
+- prolonger une date de fin.
+
+## Actions importantes
+
+### Attribuer Pro
+
+```text
+Boutique : Ma Boutique
+Plan : Pro
+Début : aujourd’hui
+Fin : dans 30 jours
+Statut : active
+```
+
+### Suspendre
+
+```text
+Raison : Paiement non reçu
+Statut : suspended
+```
+
+### Réactiver
+
+```text
+Statut : active
+```
+
+## Composants utiles
+
+```text
+src/components/billing/subscription-form.tsx
+src/components/billing/subscription-status-badge.tsx
+src/components/billing/shop-plan-selector.tsx
+```
+
+## Critères d’acceptation
+
+- Le super admin peut attribuer Pro.
+- Le super admin peut attribuer Premium.
+- Le super admin peut suspendre une boutique.
+- Le super admin peut réactiver une boutique.
+- L’action est enregistrée dans `shop_access_events`.
+
+## Merge
+
+```text
+feature/super-admin-subscriptions → dev → main
+```
+
+---
+
+# 7. Phase 5 — Gestion des factures côté super admin
+
+## Branche
+
+```text
+feature/super-admin-invoices
+```
+
+## Objectif
+
+Permettre au super admin de suivre les paiements manuels.
+
+## Nouvelle route
+
+```text
+src/routes/_authenticated/super-admin/invoices.tsx
+```
+
+## URL
+
+```text
+/super-admin/invoices
+```
+
+## Fonctionnalités
+
+- voir toutes les factures,
+- créer une facture,
+- marquer une facture comme payée,
+- marquer une facture comme en retard,
+- annuler une facture,
+- ajouter une note,
+- choisir la méthode de paiement :
+  - cash,
+  - virement,
+  - Wave,
+  - Orange Money,
+  - autre.
+
+## Statuts facture
+
+```text
+pending
+paid
+overdue
+cancelled
+```
+
+## Workflow manuel
+
+1. Le vendeur doit payer.
+2. Le super admin crée une facture `pending`.
+3. Le vendeur paie.
+4. Le super admin marque la facture `paid`.
+5. Le plan est activé ou prolongé.
+
+## Composants utiles
+
+```text
+src/components/billing/invoice-status-badge.tsx
+src/components/billing/invoice-form.tsx
+src/components/billing/payment-method-selector.tsx
+```
+
+## Critères d’acceptation
+
+- Le super admin peut créer une facture.
+- Il peut marquer une facture comme payée.
+- Il peut marquer une facture comme en retard.
+- Le paiement active ou prolonge l’abonnement.
+- L’historique est enregistré.
+
+## Merge
+
+```text
+feature/super-admin-invoices → dev → main
+```
+
+---
+
+# 8. Phase 6 — Page facturation côté vendeur
+
+## Branche
+
+```text
+feature/seller-billing
+```
+
+## Objectif
+
+Permettre au vendeur de voir son plan, son statut et ses factures.
+
+## Nouvelle route
+
+```text
+src/routes/_authenticated/admin/billing.tsx
+```
+
+## URL
+
+```text
+/admin/billing
+```
+
+## Fonctionnalités vendeur
+
+- voir le plan actuel,
+- voir le statut :
+  - active,
+  - suspended,
+  - expired,
+  - cancelled,
+- voir la date de fin,
+- voir les limites du plan,
+- voir les factures,
+- voir un message si la boutique est suspendue.
+
+## Exemple d’affichage
+
+```text
+Plan actuel : Pro
+Statut : Actif
+Date de fin : 17 juillet 2026
+
+Votre boutique est active.
+```
+
+Ou :
+
+```text
+Plan actuel : Pro
+Statut : Suspendu
+Raison : Paiement non reçu
+
+Votre boutique est temporairement indisponible.
+Contactez l’administrateur pour réactiver votre boutique.
+```
+
+## Modifier le menu vendeur
+
+Dans :
+
+```text
+src/components/admin-shell.tsx
+```
+
+Ajouter :
+
+```text
+Facturation → /admin/billing
+```
+
+## Critères d’acceptation
+
+- Le vendeur voit son plan.
+- Le vendeur voit ses factures.
+- Le vendeur ne peut pas modifier son plan.
+- Le vendeur voit clairement si sa boutique est suspendue.
+- Le lien Facturation apparaît dans le menu.
+
+## Merge
+
+```text
+feature/seller-billing → dev → main
+```
+
+---
+
+# 9. Phase 7 — Blocage d’une boutique suspendue
+
+## Branche
+
+```text
+feature/enforce-billing-access
+```
+
+## Objectif
+
+Empêcher une boutique suspendue ou expirée de fonctionner.
+
+## Fichiers concernés
+
+```text
+src/routes/shop.$slug.tsx
+src/routes/cart.tsx
+src/routes/_authenticated/admin/products.tsx
+src/routes/_authenticated/admin/orders.tsx
+src/routes/_authenticated/admin/dashboard.tsx
+```
+
+## Comportement public
+
+Si la boutique est suspendue ou expirée :
+
+```text
+/shop/:slug
+```
+
+doit afficher :
+
+```text
+Cette boutique est temporairement indisponible.
+Veuillez revenir plus tard.
+```
+
+Il ne faut pas afficher publiquement “non payé”.
+
+## Comportement vendeur
+
+Si la boutique est suspendue :
+
+- le vendeur peut se connecter,
+- il voit son dashboard,
+- il voit le message de suspension,
+- il ne peut pas créer de nouveaux produits,
+- il ne peut pas modifier les produits,
+- il ne peut pas accepter de nouvelles commandes.
+
+## Comportement panier
+
+Si la boutique est suspendue :
+
+- le panier ne doit plus permettre le checkout,
+- le bouton “Commander via WhatsApp” doit être désactivé,
+- la création de commande doit être bloquée.
+
+## Critères d’acceptation
+
+- Boutique suspendue = page publique inaccessible.
+- Boutique expirée = page publique inaccessible.
+- Vendeur voit le message de suspension.
+- Checkout bloqué si boutique suspendue.
+- Création produit bloquée si boutique suspendue.
+
+## Merge
+
+```text
+feature/enforce-billing-access → dev → main
+```
+
+---
+
+# 10. Phase 8 — Limites par plan
+
+## Branche
+
+```text
+feature/plan-limits
+```
+
+## Objectif
+
+Respecter les limites du plan.
+
+## Fonctionnalités
+
+### Limite produits
+
+Si le plan Starter permet 20 produits et que la boutique a déjà 20 produits :
+
+```text
+Impossible de créer un nouveau produit avec votre plan actuel.
+```
+
+### Limite commandes
+
+Si le plan Starter permet 100 commandes et que la boutique a déjà 100 commandes :
+
+```text
+Limite de commandes atteinte. Passez à un plan supérieur.
+```
+
+### Limite clients
+
+Si le plan impose une limite de clients, bloquer au-delà.
+
+## Fichiers concernés
+
+```text
+src/lib/api/billing.server.ts
+src/routes/_authenticated/admin/products.tsx
+src/routes/cart.tsx
+src/routes/_authenticated/admin/billing.tsx
+src/routes/_authenticated/admin/dashboard.tsx
+```
+
+## Critères d’acceptation
+
+- Un vendeur Starter ne peut pas dépasser sa limite.
+- Un vendeur Pro peut créer plus de produits.
+- Un vendeur Premium peut créer sans limite ou avec une limite élevée.
+- Le message d’erreur est clair.
+- Les limites sont visibles dans `/admin/billing`.
+
+## Merge
+
+```text
+feature/plan-limits → dev → main
+```
+
+---
+
+# 11. Phase 9 — Historique des actions
+
+## Branche
+
+```text
+feature/billing-history
+```
+
+## Objectif
+
+Garder une trace de toutes les actions importantes.
+
+## Table déjà prévue
+
+```text
+shop_access_events
+```
+
+## Actions à enregistrer
+
+```text
+plan_assigned
+plan_suspended
+plan_reactivated
+invoice_paid
+invoice_overdue
+plan_extended
+plan_cancelled
+```
+
+## Où afficher l’historique
+
+### Super admin
+
+Dans le détail boutique :
+
+```text
+/super-admin/shops/:id
+```
+
+ou dans une nouvelle page :
+
+```text
+/super-admin/shops
+```
+
+avec un panneau historique.
+
+### Vendeur
+
+Dans :
+
+```text
+/admin/billing
+```
+
+## Exemple d’historique
+
+```text
+17 juin 2026 — Plan Pro attribué par super admin
+18 juin 2026 — Boutique suspendue : paiement non reçu
+20 juin 2026 — Boutique réactivée après paiement
+```
+
+## Critères d’acceptation
+
+- Chaque action importante est enregistrée.
+- Le super admin voit l’historique complet.
+- Le vendeur voit l’historique de sa boutique.
+- Le vendeur ne voit pas l’historique des autres boutiques.
+
+## Merge
+
+```text
+feature/billing-history → dev → main
+```
+
+---
+
+# 12. Phase 10 — Notifications optionnelles
+
+## Branche
+
+```text
+feature/billing-notifications
+```
+
+## Objectif
+
+Notifier les vendeurs et le super admin.
+
+## Notifications recommandées
+
+### Pour le vendeur
+
+- plan activé,
+- plan suspendu,
+- facture en retard,
+- boutique réactivée,
+- abonnement bientôt expiré.
+
+### Pour le super admin
+
+- nouvelle boutique créée,
+- facture en retard,
+- boutique suspendue,
+- plan expiré.
+
+## Canaux possibles
+
+- email,
+- WhatsApp,
+- notification dans le dashboard.
+
+## Fichiers possibles
+
+```text
+src/lib/api/notifications.server.ts
+src/lib/email.ts
+```
+
+## Critères d’acceptation
+
+- Les notifications importantes sont envoyées ou affichées.
+- Les erreurs de notification ne bloquent pas le paiement.
+- Les messages sont clairs.
+
+## Merge
+
+```text
+feature/billing-notifications → dev → main
+```
+
+---
+
+# 13. Phase 11 — QA finale
+
+## Branche
+
+```text
+feature/final-qa
+```
+
+## Objectif
+
+Tester tout le workflow avant déploiement final.
+
+## Scénarios à tester
+
+### 1. Nouveau vendeur
+
+- créer un compte,
+- vérifier qu’une boutique est créée,
+- vérifier que le plan par défaut est Starter.
+
+### 2. Attribution Pro
+
+- super admin attribue Pro,
+- boutique devient active,
+- vendeur voit le plan Pro.
+
+### 3. Attribution Premium
+
+- super admin attribue Premium,
+- limites Premium appliquées.
+
+### 4. Suspension
+
+- super admin suspend la boutique,
+- `/shop/:slug` devient inaccessible,
+- vendeur voit le message de suspension.
+
+### 5. Réactivation
+
+- super admin réactive,
+- boutique redevient visible,
+- vendeur peut reprendre l’activité.
+
+### 6. Facture payée
+
+- super admin crée une facture,
+- marque la facture comme payée,
+- abonnement activé.
+
+### 7. Facture en retard
+
+- super admin marque facture `overdue`,
+- événement enregistré.
+
+### 8. Limite produits
+
+- vendre atteint la limite,
+- création produit bloquée.
+
+### 9. Limite commandes
+
+- boutique atteint la limite,
+- checkout bloqué.
+
+### 10. Sécurité
+
+- vendeur ne peut pas accéder à `/super-admin/*`,
+- vendeur ne peut pas modifier son plan,
+- vendeur ne peut pas voir les factures d’une autre boutique.
+
+## Commandes
+
+```bash
+npm run build
+npm run lint
+npm run typecheck
+```
+
+## Critères d’acceptation
+
+- Tous les scénarios passent.
+- Aucune erreur critique.
+- Aucune fuite de données entre boutiques.
+- Le déploiement main est propre.
+
+## Merge
+
+```text
+feature/final-qa → dev → main
+```
+
+---
+
+# 14. Ordre recommandé des branches
+
+Tu dois appliquer les branches dans cet ordre :
+
+```text
+1. feature/quality-lint
+2. feature/billing-db-schema
+3. feature/billing-server-functions
+4. feature/super-admin-plans
+5. feature/super-admin-subscriptions
+6. feature/super-admin-invoices
+7. feature/seller-billing
+8. feature/enforce-billing-access
+9. feature/plan-limits
+10. feature/billing-history
+11. feature/billing-notifications
+12. feature/final-qa
+```
+
+Pourquoi cet ordre ?
+
+Parce que chaque fonctionnalité dépend de la précédente.
+
+Exemple :
+
+- tu ne peux pas créer l’interface super admin des plans avant d’avoir la table `plans`,
+- tu ne peux pas bloquer une boutique suspendue avant d’avoir le statut effectif,
+- tu ne peux pas gérer les limites avant d’avoir les plans.
+
+---
+
+# 15. Exemple concret de cycle Git complet
+
+## Exemple : feature `billing-db-schema`
+
+```bash
+git checkout dev
+git pull origin dev
+
+git checkout -b feature/billing-db-schema
+
+# développement des migrations
+
+git add .
+git commit -m "feat: add billing database schema"
+
+git push origin feature/billing-db-schema
+
+git checkout dev
+git merge --no-ff feature/billing-db-schema
+
+npm run build
+npm run lint
+npm run typecheck
+
+git checkout main
+git pull origin main
+git merge --no-ff dev
+git push origin main
+```
+
+---
+
+# 16. Tags de version recommandés
+
+Après chaque grosse étape validée sur `main`, tu peux créer un tag.
+
+Exemple :
+
+```bash
+git tag -a v0.1.0-quality -m "Quality cleanup"
+git push origin v0.1.0-quality
+```
+
+Puis :
+
+```bash
+git tag -a v0.2.0-billing-schema -m "Billing schema"
+git push origin v0.2.0-billing-schema
+```
+
+Puis :
+
+```bash
+git tag -a v0.3.0-super-admin-billing -m "Super admin billing"
+git push origin v0.3.0-super-admin-billing
+```
+
+---
+
+# 17. Checklist de merge vers `dev`
+
+Avant de merger une `feature/*` vers `dev` :
+
+```text
+[ ] Code formaté
+[ ] Build OK
+[ ] Lint OK
+[ ] Typecheck OK
+[ ] Migrations testées
+[ ] RLS vérifiée
+[ ] Pas de secret exposé côté client
+[ ] Pas de modification directe dangereuse des tables billing côté vendeur
+[ ] Scénario principal testé manuellement
+```
+
+---
+
+# 18. Checklist de merge vers `main`
+
+Avant de merger `dev` vers `main` :
+
+```text
+[ ] Toutes les features de la version sont terminées
+[ ] Dev testé
+[ ] Build OK
+[ ] Lint OK
+[ ] Typecheck OK
+[ ] Données de test nettoyées si nécessaire
+[ ] Migrations compatibles production
+[ ] Super admin testé
+[ ] Vendeur testé
+[ ] Boutique suspendue testée
+[ ] Boutique active testée
+[ ] Paiement manuel testé
+```
+
+---
+
+# 19. Résultat final après toutes les phases
+
+À la fin, tu auras une application où :
+
+- le vendeur crée sa boutique,
+- le vendeur reçoit un plan par défaut,
+- le super admin crée les plans,
+- le super admin attribue Pro ou Premium,
+- le super admin suspend une boutique si le vendeur ne paie pas,
+- le super admin réactive une boutique après paiement,
+- les factures manuelles sont suivies,
+- les boutiques suspendues ne sont plus visibles publiquement,
+- les vendeurs voient leur statut,
+- les limites par plan sont appliquées,
+- toutes les actions importantes sont historisées.
+
+C’est le plan le plus propre pour avancer fonctionnalité par fonctionnalité avec ton workflow :
+
+```text
+feature → dev → main
+```
